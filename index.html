@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AI 旅遊共同規劃助手 - VVN & YEN 牽手冒險篇</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, addDoc, collection, query, onSnapshot, deleteDoc, updateDoc, writeBatch, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- 1. 金鑰配置 ---
+        const MAP_API_KEY = "AIzaSyDySqsuuYqf9fymqhAfhc-sEeA9A9tabQE"; 
+        const GEMINI_API_KEY = "AIzaSyDySqsuuYqf9fymqhAfhc-sEeA9A9tabQE"; 
+        const WEATHER_KEY = "59b4ba32b37d36254fe648f969f5bf56"; 
+
+        // --- Firebase 設定檢查與初始化 ---
+        let firebaseConfig;
+        
+        // 檢查是否在 Canvas 環境或是本地環境
+        if (typeof __firebase_config !== 'undefined') {
+            // 在 Canvas 線上環境，直接使用注入的設定
+            firebaseConfig = JSON.parse(__firebase_config);
+        } else {
+            // [重要] 下載後請在此處填入您的 Firebase 設定
+            // 您可以到 https://console.firebase.google.com/ 建立專案並取得以下資訊
+            firebaseConfig = {
+                apiKey: "AIzaSyAQBeJRH8aUL0wA5e1ZoHmYpkbrG27zsJE",
+                authDomain: "travel-57e5f.firebaseapp.com",
+                projectId: "travel-57e5f",
+                storageBucket: "travel-57e5f.firebasestorage.app",
+                messagingSenderId: "691861173646",
+                appId: "1:691861173646:web:7c829c13eeb3d7addf20df"
+            };
+            
+            // 檢查使用者是否已設定 (簡單檢查 apiKey 是否被替換)
+            if (firebaseConfig.apiKey === "請填入您的_API_KEY") {
+                alert("⚠️ 請注意：\n\n這份檔案下載後，需要設定 Firebase 資料庫才能使用雲端功能。\n\n請用文字編輯器打開此檔案，在第 30 行左右填入您的 Firebase Config。");
+            }
+        }
+
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'travel-planner-v5';
+
+        // --- 2. 狀態變數 ---
+        let itinerary = [];
+        let checklistState = {};
+        let selectedPlace = null;
+        let userName = localStorage.getItem('planner_user_name') || "";
+        let map = null;
+
+        // --- 3. 核心邏輯 (內部函式，不掛載到 Window 以避免汙染) ---
+
+        // 初始化
+        async function initApp() {
+            // 綁定靜態按鈕事件 (這是最穩定的做法)
+            document.getElementById('add-btn')?.addEventListener('click', addToItineraryCloud);
+            document.getElementById('clear-btn')?.addEventListener('click', clearAllDataCloud);
+            document.getElementById('switch-user-btn')?.addEventListener('click', () => { localStorage.clear(); location.reload(); });
+            
+            // 身份選擇按鈕
+            document.getElementById('btn-vvn')?.addEventListener('click', () => selectUser('VVN'));
+            document.getElementById('btn-yen')?.addEventListener('click', () => selectUser('YEN'));
+
+            // AI 與其他 UI
+            document.getElementById('pokeball-launcher')?.addEventListener('click', toggleChat);
+            document.getElementById('chat-minimize')?.addEventListener('click', toggleChat);
+            document.getElementById('send-chat')?.addEventListener('click', handleChat);
+            document.getElementById('chat-input')?.addEventListener('keypress', (e) => { if (e.key === 'Enter') handleChat(); });
+            
+            // 分頁切換
+            document.getElementById('tab-itinerary')?.addEventListener('click', () => switchTab('itinerary'));
+            document.getElementById('tab-checklist')?.addEventListener('click', () => switchTab('checklist'));
+
+            // *** 關鍵修復：事件代理 (Event Delegation) ***
+            // 監聽整個清單容器的點擊，而不是個別按鈕
+            const listContainer = document.getElementById('content-itinerary');
+            
+            // 點擊空白處關閉所有選單
+            document.addEventListener('click', (e) => {
+                if (!e.target.closest('.menu-trigger')) {
+                    document.querySelectorAll('.dropdown-menu').forEach(el => el.classList.add('hidden'));
+                }
+            });
+
+            listContainer?.addEventListener('click', (e) => {
+                // 1. 切換選單顯示
+                const menuBtn = e.target.closest('.menu-trigger');
+                if (menuBtn) {
+                    e.stopPropagation();
+                    const menu = menuBtn.nextElementSibling;
+                    // 先關閉其他所有選單
+                    document.querySelectorAll('.dropdown-menu').forEach(el => {
+                        if (el !== menu) el.classList.add('hidden');
+                    });
+                    menu.classList.toggle('hidden');
+                    return;
+                }
+
+                // 2. 刪除選項
+                const deleteOption = e.target.closest('.delete-option');
+                if (deleteOption) {
+                    e.stopPropagation();
+                    const id = deleteOption.dataset.id;
+                    deleteItemCloud(id);
+                    return;
+                }
+
+                // 3. 地圖選項 (<a> 標籤，讓它自然跳轉)
+                const mapOption = e.target.closest('.map-option');
+                if (mapOption) {
+                    e.stopPropagation();
+                }
+            });
+
+            const checklistContainer = document.getElementById('checklist-grid');
+            checklistContainer?.addEventListener('change', (e) => {
+                if (e.target.type === 'checkbox') {
+                    toggleCheckCloud(e.target.dataset.key);
+                }
+            });
+
+            // Firebase 登入
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                await signInWithCustomToken(auth, __initial_auth_token);
+            } else {
+                await signInAnonymously(auth);
+            }
+
+            onAuthStateChanged(auth, (user) => {
+                if (user && !userName) {
+                    document.getElementById('name-modal').classList.remove('hidden');
+                } else if (userName) {
+                    document.getElementById('display-username').innerText = userName;
+                    updateHeaderStyles(userName);
+                    startSyncing();
+                }
+            });
+
+            const script = document.createElement('script');
+            script.src = `https://maps.googleapis.com/maps/api/js?key=${MAP_API_KEY}&libraries=places&callback=initMapGlobal`;
+            script.async = true; script.defer = true;
+            document.head.appendChild(script);
+        }
+
+        // --- 功能實作 ---
+
+        function updateHeaderStyles(currentName) {
+            const vvnLabel = document.getElementById('header-name-vvn');
+            const yenLabel = document.getElementById('header-name-yen');
+            
+            if(vvnLabel && yenLabel) {
+                // 重置
+                vvnLabel.classList.remove('text-rose-500', 'text-slate-400');
+                yenLabel.classList.remove('text-rose-500', 'text-slate-400');
+
+                if (currentName === 'VVN') {
+                    vvnLabel.classList.add('text-rose-500'); // 紅色
+                    yenLabel.classList.add('text-slate-400'); // 灰色
+                } else if (currentName === 'YEN') {
+                    vvnLabel.classList.add('text-slate-400'); // 灰色
+                    yenLabel.classList.add('text-rose-500'); // 紅色
+                }
+            }
+        }
+
+        async function selectUser(name) {
+            userName = name;
+            localStorage.setItem('planner_user_name', name);
+            updateHeaderStyles(name);
+
+            const overlay = document.getElementById('battle-transition-overlay');
+            const battleText = document.getElementById('battle-text');
+            overlay.classList.remove('hidden');
+            
+            setTimeout(() => {
+                battleText.innerText = `${name} 夥伴已加入隊伍！`;
+                document.getElementById('name-modal').classList.add('hidden');
+            }, 600);
+            
+            setTimeout(() => {
+                document.getElementById('display-username').innerText = name;
+                startSyncing(); 
+                overlay.classList.add('fade-out');
+                setTimeout(() => { 
+                    overlay.classList.add('hidden'); 
+                    overlay.classList.remove('fade-out'); 
+                }, 500);
+            }, 2000);
+        }
+
+        async function addToItineraryCloud() {
+            if (!auth.currentUser) return showToast("身份驗證中...");
+            if (!selectedPlace) return showToast("請先選擇地點");
+
+            try {
+                const newItem = {
+                    ...selectedPlace,
+                    date: document.getElementById("visit-date").value, 
+                    time: document.getElementById("visit-time").value,
+                    temp: document.getElementById("temp")?.innerText || "--°C",
+                    rain: document.getElementById("rain-chance")?.innerText || "--%",
+                    createdBy: userName,
+                    createdAt: Date.now(),
+                    order: itinerary.length
+                };
+                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'itinerary'), newItem);
+                showToast(`捕捉行程成功！✨`);
+                document.getElementById("weather-section").classList.add("hidden");
+                document.getElementById("search-placeholder").classList.remove("hidden");
+                document.getElementById("pac-input").value = "";
+                selectedPlace = null;
+            } catch (error) { console.error(error); showToast("新增失敗 (請檢查 Firebase 設定)"); }
+        }
+
+        async function deleteItemCloud(docId) {
+            if (!auth.currentUser) return showToast("請先登入");
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', docId);
+                await deleteDoc(docRef);
+                showToast("行程已移除 ❌");
+            } catch (error) { console.error(error); showToast("移除失敗"); }
+        }
+
+        async function clearAllDataCloud() {
+            if (!confirm("確定要重置所有雲端數據嗎？此操作不可逆！")) return;
+            try {
+                const batch = writeBatch(db);
+                const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'itinerary'));
+                const snapshot = await getDocs(q);
+                snapshot.forEach(d => batch.delete(d.ref));
+                await batch.commit();
+                showToast("雲端資料已重置 ✨");
+            } catch (error) { console.error(error); showToast("重置失敗"); }
+        }
+
+        async function toggleCheckCloud(itemKey) {
+            try {
+                const isChecked = !checklistState[itemKey];
+                const ref = doc(db, 'artifacts', appId, 'public', 'data', 'checklist', itemKey);
+                await setDoc(ref, { checked: isChecked });
+            } catch (e) { console.error(e); }
+        }
+
+        function startSyncing() {
+            if (!auth.currentUser) return;
+            
+            const itineraryRef = collection(db, 'artifacts', appId, 'public', 'data', 'itinerary');
+            onSnapshot(itineraryRef, (snapshot) => {
+                const data = [];
+                snapshot.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+                itinerary = data.sort((a, b) => (a.order || 0) - (b.order || 0));
+                refreshUI();
+            });
+
+            const checklistRef = collection(db, 'artifacts', appId, 'public', 'data', 'checklist');
+            onSnapshot(checklistRef, (snapshot) => {
+                const state = {};
+                snapshot.forEach(doc => { state[doc.id] = doc.data().checked; });
+                checklistState = state;
+                if (document.getElementById('tab-checklist').classList.contains('tab-active')) renderChecklist();
+            });
+        }
+
+        // Map Callback
+        window.initMapGlobal = () => {
+            const tokyo = { lat: 35.6895, lng: 139.6917 };
+            map = new google.maps.Map(document.getElementById("map"), {
+                center: tokyo, zoom: 12, disableDefaultUI: true, zoomControl: true,
+                styles: [{ featureType: "water", stylers: [{ color: "#d9f2ff" }] }]
+            });
+
+            const input = document.getElementById("pac-input");
+            if (!google.maps.places) return;
+            
+            const autocomplete = new google.maps.places.Autocomplete(input, {
+                componentRestrictions: { country: "jp" },
+                fields: ["geometry", "name", "formatted_address"]
+            });
+            
+            autocomplete.bindTo("bounds", map);
+            autocomplete.addListener("place_changed", async () => {
+                const place = autocomplete.getPlace();
+                if (!place || !place.geometry) return;
+                
+                map.panTo(place.geometry.location);
+                map.setZoom(16);
+                
+                selectedPlace = {
+                    name: place.name, address: place.formatted_address,
+                    lat: place.geometry.location.lat(), lng: place.geometry.location.lng()
+                };
+                
+                document.getElementById("weather-section").classList.remove("hidden");
+                document.getElementById("search-placeholder").classList.add("hidden");
+                document.getElementById("place-name-display").innerText = place.name;
+                
+                await fetchWeatherData(selectedPlace.lat, selectedPlace.lng);
+            });
+        };
+
+        async function fetchWeatherData(lat, lng) {
+            try {
+                const url = `https://api.openweathermap.org/data/2.5/forecast?lat=${lat}&lon=${lng}&appid=${WEATHER_KEY}&units=metric&lang=zh_tw`;
+                const res = await fetch(url);
+                const data = await res.json();
+                if (data.list) {
+                    document.getElementById("temp").innerText = `${Math.round(data.list[0].main.temp)}°C`;
+                    document.getElementById("humidity").innerText = `${data.list[0].main.humidity}%`;
+                    document.getElementById("rain-chance").innerText = `${Math.round((data.list[0].pop || 0) * 100)}%`;
+                }
+            } catch (e) { console.error(e); }
+        }
+
+        // UI 渲染
+        function refreshUI() {
+            const list = document.getElementById("content-itinerary");
+            const empty = document.getElementById("empty-state");
+            const countTab = document.getElementById("itinerary-count-tab");
+            const lastUpdate = document.getElementById('last-update');
+
+            if (countTab) countTab.innerText = itinerary.length;
+            
+            if (list) {
+                list.querySelectorAll('.itinerary-card, .date-header').forEach(c => c.remove());
+            }
+
+            if (itinerary.length === 0) {
+                if (empty) empty.classList.remove("hidden");
+            } else {
+                if (empty) empty.classList.add("hidden");
+                let lastDate = "";
+                itinerary.forEach((item, idx) => {
+                    if (item.date !== lastDate) {
+                        const h = document.createElement("div");
+                        h.className = "date-header flex items-center gap-4 mt-6";
+                        h.innerHTML = `<div class="h-[1px] flex-grow bg-slate-200"></div><div class="bg-indigo-100 text-indigo-700 px-4 py-1 rounded-full text-[10px] font-bold">${item.date}</div><div class="h-[1px] flex-grow bg-slate-200"></div>`;
+                        if (list) list.appendChild(h);
+                        lastDate = item.date;
+                    }
+                    const card = document.createElement("div");
+                    card.dataset.id = item.id;
+                    
+                    const userClass = item.createdBy === 'VVN' ? 'card-vvn' : 'card-yen';
+                    card.className = `itinerary-card group bg-white p-5 rounded-2xl border border-slate-100 shadow-sm flex items-center gap-4 animate-fade-in ${userClass}`;
+                    
+                    const mapUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.name)}&query_place_id=${item.lat},${item.lng}`;
+
+                    card.innerHTML = `
+                        <!-- 左側：下拉選單區 -->
+                        <div class="relative">
+                            <button class="menu-trigger w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition-colors">
+                                <i class="fas fa-ellipsis-v"></i>
+                            </button>
+                            <div class="dropdown-menu hidden absolute left-0 top-full mt-1 bg-white shadow-xl rounded-xl border border-slate-100 z-50 w-32 overflow-hidden">
+                                <a href="${mapUrl}" target="_blank" class="map-option block w-full text-left px-4 py-3 hover:bg-blue-50 text-xs font-bold text-slate-600 transition-colors flex items-center">
+                                    <i class="fas fa-map-marked-alt mr-2 text-blue-500"></i>開啟地圖
+                                </a>
+                                <button class="delete-option block w-full text-left px-4 py-3 hover:bg-red-50 text-red-500 text-xs font-bold transition-colors border-t border-slate-50 flex items-center" data-id="${item.id}">
+                                    <i class="fas fa-trash-alt mr-2"></i>刪除行程
+                                </button>
+                            </div>
+                        </div>
+                        <div class="drag-handle text-slate-300 p-1 hover:text-slate-500 cursor-move ml-1"><i class="fas fa-grip-vertical"></i></div>
+
+                        <!-- 中間：資訊 -->
+                        <div class="flex-grow pl-2 border-l border-slate-100 ml-2 overflow-hidden">
+                            <div class="flex items-center gap-2 mb-1 flex-wrap">
+                                <span class="bg-rose-600 text-white w-5 h-5 rounded text-[9px] flex items-center justify-center font-bold flex-shrink-0">${idx + 1}</span>
+                                <span class="text-[10px] font-bold text-slate-400 whitespace-nowrap">${item.time}</span>
+                                <span class="text-[9px] font-bold text-slate-300 border px-1 rounded ml-1 uppercase whitespace-nowrap">${item.createdBy}</span>
+                            </div>
+                            <h4 class="font-bold text-slate-800 text-sm truncate">${item.name}</h4>
+                        </div>
+
+                        <!-- 右側：天氣 -->
+                        <div class="flex flex-col items-end gap-0.5 flex-shrink-0">
+                            <span class="text-[10px] text-rose-500 font-bold">${item.temp}</span>
+                            <span class="text-[9px] text-blue-400 font-bold">🌧️ ${item.rain}</span>
+                        </div>
+                    `;
+                    if (list) list.appendChild(card);
+                });
+            }
+            if (lastUpdate) lastUpdate.innerText = `最後更新: ${new Date().toLocaleTimeString()}`;
+            
+            const el = document.getElementById('content-itinerary');
+            if (el && !el.sortable) {
+                Sortable.create(el, {
+                    animation: 150,
+                    handle: ".drag-handle",
+                    draggable: ".itinerary-card",
+                    filter: '.menu-trigger, .dropdown-menu, a',
+                    preventOnFilter: false,
+                    onEnd: async function () {
+                         const cards = Array.from(el.querySelectorAll('.itinerary-card'));
+                         const batch = writeBatch(db);
+                         cards.forEach((card, idx) => {
+                             const id = card.dataset.id;
+                             if (id) {
+                                 const ref = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', id);
+                                 batch.update(ref, { order: idx });
+                             }
+                         });
+                         await batch.commit();
+                    }
+                });
+                el.sortable = true;
+            }
+        }
+
+        function renderChecklist() {
+            const grid = document.getElementById('checklist-grid'); 
+            if (!grid) return;
+            grid.innerHTML = '';
+            
+            const DEFAULT_CHECKLIST = {
+                "證件文件": ["護照與簽證", "機票資訊", "住宿預約單", "保險憑證"],
+                "金錢財務": ["日幣現金", "海外刷卡信用卡", "西瓜卡/JR Pass"],
+                "電子產品": ["手機與充電線", "行動電源", "日本轉接頭", "Wifi機/網卡"],
+                "日常用品": ["換洗衣物", "好走路的鞋", "手帕/毛巾", "環保袋"]
+            };
+            const catImg = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/items/berry.png";
+
+            Object.entries(DEFAULT_CHECKLIST).forEach(([cat, items]) => {
+                const div = document.createElement('div'); 
+                div.className = "bg-white p-5 rounded-2xl border border-slate-100 shadow-sm animate-fade-in";
+                div.innerHTML = `<h4 class="font-bold text-sm mb-3 flex items-center gap-2"><img src="${catImg}" class="w-4">${cat}</h4>` + items.map(i => `
+                    <label class="flex items-center gap-3 p-1.5 hover:bg-slate-50 rounded text-xs cursor-pointer">
+                        <input type="checkbox" ${checklistState[i] ? 'checked' : ''} data-key="${i}" class="rounded text-rose-600 focus:ring-rose-500">
+                        <span class="${checklistState[i] ? 'checked-item' : ''}">${i}</span>
+                    </label>`).join('');
+                grid.appendChild(div);
+            });
+        }
+
+        function switchTab(t) {
+            const tabItinerary = document.getElementById('tab-itinerary');
+            const tabChecklist = document.getElementById('tab-checklist');
+            const contentItinerary = document.getElementById('content-itinerary');
+            const contentChecklist = document.getElementById('content-checklist');
+
+            if (t === 'itinerary') {
+                contentItinerary.classList.remove('hidden');
+                contentChecklist.classList.add('hidden');
+                tabItinerary.classList.add('tab-active', 'text-rose-500');
+                tabItinerary.classList.remove('text-slate-400');
+                tabChecklist.classList.remove('tab-active', 'text-rose-500');
+                tabChecklist.classList.add('text-slate-400');
+            } else {
+                contentItinerary.classList.add('hidden');
+                contentChecklist.classList.remove('hidden');
+                tabItinerary.classList.remove('tab-active', 'text-rose-500');
+                tabItinerary.classList.add('text-slate-400');
+                tabChecklist.classList.add('tab-active', 'text-rose-500');
+                tabChecklist.classList.remove('text-slate-400');
+                renderChecklist();
+            }
+        }
+
+        // Helpers
+        function showToast(m) {
+            const t = document.getElementById("toast"); 
+            if (t) {
+                document.getElementById("toast-text").innerText = m;
+                t.style.transform = "translate(-50%, 150%)"; 
+                setTimeout(() => t.style.transform = "translate(-50%, -250%)", 3000);
+            }
+        }
+        
+        function toggleChat() {
+            const widget = document.getElementById('chat-widget');
+            if (widget) {
+                widget.classList.toggle('chat-hidden'); widget.classList.toggle('chat-visible'); 
+            }
+        }
+
+        // Gemini AI
+        async function askGemini(query) {
+            const systemPrompt = "你是專業的日本旅遊助手。請用繁體中文回答。";
+            try {
+                const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${GEMINI_API_KEY}`, {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ contents: [{ parts: [{ text: query }] }], systemInstruction: { parts: [{ text: systemPrompt }] } })
+                });
+                const result = await response.json();
+                return result.candidates?.[0]?.content?.parts?.[0]?.text || "抱歉，目前無法回答。";
+            } catch (e) { return "連線失敗，請檢查 API Key。"; }
+        }
+        
+        async function handleChat() {
+            const input = document.getElementById("chat-input");
+            const text = input.value.trim(); if (!text) return;
+            
+            const container = document.getElementById("chat-messages");
+            const userDiv = document.createElement("div");
+            userDiv.className = "bg-slate-200 p-4 rounded-2xl rounded-tr-none self-end ml-auto text-slate-800 font-bold max-w-[85%]";
+            userDiv.innerText = text;
+            container.appendChild(userDiv);
+            
+            input.value = "";
+            const aiDiv = document.createElement("div");
+            aiDiv.className = "bg-slate-900 p-4 rounded-2xl rounded-tl-none text-white font-bold max-w-[85%]";
+            aiDiv.innerText = "思考中...";
+            container.appendChild(aiDiv);
+            container.scrollTop = container.scrollHeight;
+
+            const reply = await askGemini(text);
+            aiDiv.innerText = reply;
+            container.scrollTop = container.scrollHeight;
+        }
+
+        const dateInput = document.getElementById('visit-date');
+        const timeInput = document.getElementById('visit-time');
+        if (dateInput) dateInput.value = new Date().toISOString().split('T')[0];
+        if (timeInput) timeInput.value = "10:00";
+
+        window.onload = initApp;
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;700;900&display=swap');
+        
+        body { 
+            font-family: 'Noto Sans TC', sans-serif; 
+            background-color: #f8fafc;
+            background-image: linear-gradient(#e2e8f0 1px, transparent 1px), linear-gradient(90deg, #e2e8f0 1px, transparent 1px);
+            background-size: 30px 30px;
+            height: 100vh; overflow: hidden; color: #334155;
+        }
+
+        /* 手機版適配 */
+        @media (max-width: 768px) {
+            body { height: auto; overflow: auto; }
+            .travel-banner { height: 120px; }
+            #map { height: 200px; }
+            section { height: auto !important; overflow: visible !important; }
+            main { height: auto !important; overflow: visible !important; }
+            .itinerary-list, .checklist-container { height: auto !important; min-height: 400px; }
+            .fixed.bottom-6 { bottom: 20px; right: 20px; }
+        }
+
+        /* 戰鬥轉場 */
+        #battle-transition-overlay { z-index: 2000000; position: fixed; inset: 0; }
+        .battle-bar { height: 50%; width: 100%; background: #1e293b; position: absolute; transition: transform 0.6s cubic-bezier(0.8, 0, 0.2, 1); }
+        .bar-t { top: 0; transform: translateY(-100%); }
+        .bar-b { bottom: 0; transform: translateY(100%); }
+        #battle-transition-overlay:not(.hidden) .bar-t { transform: translateY(0); }
+        #battle-transition-overlay:not(.hidden) .bar-b { transform: translateY(0); }
+        .battle-flash { position: absolute; inset: 0; background: #fff; animation: flashAnim 0.1s 3 linear forwards; opacity: 0; pointer-events: none; }
+        @keyframes flashAnim { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+        .fade-out { opacity: 0; transition: opacity 0.5s; }
+
+        /* 牽手視覺 Header */
+        .travel-banner {
+            height: 140px; background: linear-gradient(135deg, #fef2f2 0%, #ffffff 100%);
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            border-bottom: 2px solid #e2e8f0; position: relative; overflow: hidden;
+        }
+        .walking-scene { display: flex; align-items: flex-end; gap: 30px; position: relative; animation: walk 2s infinite ease-in-out; }
+        @keyframes walk { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+        .love-icon { position: absolute; top: -15px; left: 50%; transform: translateX(-50%); color: #ee1515; font-size: 16px; animation: pulse 1s infinite; }
+        @keyframes pulse { 0% { transform: translateX(-50%) scale(1); opacity: 0.5; } 50% { transform: translateX(-50%) scale(1.3); opacity: 1; } 100% { transform: translateX(-50%) scale(1); opacity: 0.5; } }
+
+        /* 行程卡片 */
+        .itinerary-card { 
+            background: white; border: 1px solid #e2e8f0; border-left-width: 6px; border-radius: 16px;
+            transition: all 0.3s;
+        }
+        .itinerary-card:hover { transform: translateX(5px); box-shadow: 0 4px 12px rgba(0,0,0,0.05); }
+        .card-vvn { border-left-color: #ee1515; }
+        .card-yen { border-left-color: #334155; }
+
+        /* 地圖導航按鈕 */
+        .map-link-btn { width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; border-radius: 50%; background: #f1f5f9; color: #64748b; transition: all 0.2s; cursor: pointer; }
+        .map-link-btn:hover { background: #dbeafe; color: #3b82f6; transform: scale(1.1); }
+        
+        /* 刪除按鈕 */
+        .delete-btn { width: 34px; height: 34px; display: flex; align-items: center; justify-content: center; border-radius: 50%; color: #cbd5e1; transition: all 0.2s; cursor: pointer; }
+        .delete-btn:hover { color: #ef4444; background: #fef2f2; transform: scale(1.1); }
+
+        #map { height: 180px; border-radius: 12px; border: 1px solid #e2e8f0; margin-top: 15px; }
+        
+        /* 跑道 */
+        .adventure-path { height: 60px; background: #fff; position: relative; overflow: hidden; border-top: 1px solid #e2e8f0; }
+        @keyframes chase { 0% { left: -150px; } 100% { left: 110%; } }
+        .chaser { position: absolute; bottom: 8px; z-index: 10; animation: chase 12s infinite linear; }
+        
+        /* AI 對話框 */
+        #chat-widget { transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); transform-origin: bottom right; z-index: 100; }
+        .chat-hidden { transform: scale(0); opacity: 0; pointer-events: none; visibility: hidden; }
+        .chat-visible { transform: scale(1); opacity: 1; pointer-events: auto; visibility: visible; }
+
+        .pokeball-btn {
+            width: 56px; height: 56px; background: #fff; border-radius: 50%; position: relative; overflow: hidden; border: 3px solid #222;
+            box-shadow: 0 8px 20px rgba(0,0,0,0.1); cursor: pointer; transition: 0.3s;
+        }
+        .pokeball-btn::before { content: ''; position: absolute; top: 0; left: 0; width: 100%; height: 50%; background: #ee1515; border-bottom: 3px solid #222; }
+        .pokeball-btn::after { content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 14px; height: 14px; background: #fff; border: 3px solid #222; border-radius: 50%; z-index: 5; }
+        .pokeball-btn:hover { transform: scale(1.1) rotate(15deg); }
+
+        .easter-egg { position: absolute; opacity: 0.15; transition: 0.3s; cursor: help; z-index: 5; }
+        .easter-egg:hover { opacity: 0.8; }
+        
+        .pac-container { z-index: 999999 !important; border-radius: 12px !important; border: 1px solid #e2e8f0 !important; box-shadow: 0 10px 25px rgba(0,0,0,0.1) !important; }
+        .itinerary-list, .checklist-container { height: calc(100vh - 220px); }
+    </style>
+</head>
+<body class="flex flex-col md:flex-row">
+
+    <!-- 戰鬥進場效果 -->
+    <div id="battle-transition-overlay" class="hidden">
+        <div class="battle-flash"></div>
+        <div class="battle-bar bar-t"></div>
+        <div class="battle-bar bar-b"></div>
+        <div class="absolute inset-0 flex flex-col items-center justify-center z-20 text-white font-black italic">
+            <h1 id="battle-text" class="text-3xl tracking-widest text-center px-6">冒險準備中！</h1>
+        </div>
+    </div>
+
+    <!-- 夥伴選擇 -->
+    <div id="name-modal" class="fixed inset-0 bg-slate-900/60 z-[1000000] flex items-center justify-center backdrop-blur-sm hidden">
+        <div class="bg-white p-10 rounded-3xl shadow-2xl w-[480px] text-center border border-slate-200 animate-fade-in relative overflow-hidden">
+            <div class="absolute top-0 left-0 w-full h-1.5 bg-[#ee1515]"></div>
+            <h2 class="text-2xl font-black mb-2 text-slate-800 tracking-tight italic">選擇您的夥伴寶可夢</h2>
+            <p class="text-sm text-slate-400 mb-8 italic">VVN & YEN 的日本冒險計畫 🇯🇵</p>
+            <div class="grid grid-cols-2 gap-6">
+                <button id="btn-vvn" class="flex flex-col items-center gap-4 p-8 bg-slate-50 hover:bg-rose-50 rounded-2xl border-2 border-transparent hover:border-rose-200 transition-all group">
+                    <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/25.png" class="w-16 group-hover:scale-110 transition-transform">
+                    <span class="font-bold text-slate-700 italic tracking-widest uppercase">夥伴 VVN</span>
+                </button>
+                <button id="btn-yen" class="flex flex-col items-center gap-4 p-8 bg-slate-50 hover:bg-indigo-50 rounded-2xl border-2 border-transparent hover:border-indigo-200 transition-all group">
+                    <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/133.png" class="w-16 group-hover:scale-110 transition-transform">
+                    <span class="font-bold text-slate-700 italic tracking-widest uppercase">夥伴 YEN</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 左側導航欄 -->
+    <section class="w-full md:w-[420px] flex-shrink-0 flex flex-col border-r border-slate-200 z-10 overflow-y-auto relative bg-white">
+        <!-- 牽手視覺 (Header) -->
+        <div class="travel-banner">
+            <div class="walking-scene">
+                <i class="fas fa-heart love-icon"></i>
+                <div class="flex flex-col items-center">
+                    <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated/25.gif" class="w-12">
+                    <span id="header-name-vvn" class="text-[9px] font-bold text-slate-400 uppercase">VVN</span>
+                </div>
+                <div class="flex flex-col items-center">
+                    <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated/133.gif" class="w-12">
+                    <span id="header-name-yen" class="text-[9px] font-bold text-slate-400 uppercase">YEN</span>
+                </div>
+            </div>
+            <p class="text-[9px] font-black uppercase tracking-widest mt-2 opacity-30">一起去旅行吧！</p>
+            
+            <!-- 彩蛋: 胡說樹 -->
+            <div class="easter-egg -right-1 bottom-1" title="胡說樹正在路邊觀察...">
+                <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/185.png" class="w-10 h-10 grayscale brightness-150">
+            </div>
+        </div>
+
+        <div class="p-6 bg-slate-900 text-white">
+            <div class="flex justify-between items-center mb-6 font-black italic tracking-tighter">
+                <h1 class="text-lg">POKÉ-QUEST JAPAN</h1>
+                <div class="text-[10px] bg-white/10 px-3 py-1 rounded-full border border-white/20 uppercase">
+                    <span id="display-username">--</span>
+                </div>
+            </div>
+            <input id="pac-input" type="text" placeholder="尋找日本冒險目的地..." 
+                class="w-full p-4 rounded-xl text-gray-800 focus:outline-none border-none text-sm font-medium">
+        </div>
+
+        <div id="weather-section" class="hidden p-6 animate-fade-in bg-white border-b">
+            <div class="flex justify-between items-start mb-6 font-black italic">
+                <div class="max-w-[70%]">
+                    <h2 id="place-name-display" class="text-xl text-slate-800 truncate tracking-tighter underline decoration-rose-500 decoration-2">地點</h2>
+                    <p class="text-rose-500 text-[10px] mt-1 uppercase">數據已鎖定！⚡️</p>
+                </div>
+                <div class="text-right"><span id="temp" class="text-4xl text-slate-800 tracking-tighter italic font-black">--°C</span></div>
+            </div>
+            <div class="grid grid-cols-2 gap-4 mb-6 text-center text-xs font-black italic">
+                <div class="bg-slate-50 p-4 rounded-xl border border-slate-100">
+                    <p class="text-slate-400 uppercase tracking-widest mb-1">降雨率</p>
+                    <p id="rain-chance" class="text-slate-700 text-lg">--%</p>
+                </div>
+                <div class="bg-slate-50 p-4 rounded-xl border border-slate-100">
+                    <p class="text-slate-400 uppercase tracking-widest mb-1">濕度</p>
+                    <p id="humidity" class="text-slate-700 text-lg">--%</p>
+                </div>
+            </div>
+            <div class="space-y-4 mb-8 text-[11px] font-black italic uppercase">
+                <div class="flex gap-4">
+                    <div class="flex-grow">
+                        <label class="text-slate-400 block mb-1">日期</label>
+                        <input id="visit-date" type="date" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-100 outline-none">
+                    </div>
+                    <div class="w-32">
+                        <label class="text-slate-400 block mb-1">時間</label>
+                        <input id="visit-time" type="time" value="10:00" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-100 outline-none">
+                    </div>
+                </div>
+            </div>
+            <button id="add-btn" class="w-full py-4 bg-slate-900 hover:bg-black text-white rounded-xl shadow-lg transition-all font-black text-xs italic tracking-widest uppercase active:scale-95">加入冒險計畫</button>
+            <div id="map"></div>
+        </div>
+        
+        <div id="search-placeholder" class="p-10 text-center text-slate-300 flex-grow flex flex-col justify-center items-center opacity-40">
+            <i class="fas fa-map-pin text-4xl mb-4 opacity-20"></i>
+            <p class="text-[10px] font-black uppercase tracking-widest italic">開始您的行程規劃</p>
+        </div>
+
+        <div class="adventure-path">
+            <div class="chaser" style="animation-delay: 0s;"><img src="https://media.tenor.com/S-KAnS39M0wAAAAj/ash-cycling.gif" class="w-12"></div>
+            <div class="chaser" style="animation-delay: -1.5s;"><img src="https://gd-hbimg-edge.huabanimg.com/b0c6d99889df54d5a79469c0cc6f8f92825a01ca4d37-4mflLx_fw658?auth_key=1766491200-e6efa061b8964212a2a68e1601d389de-0-9a72a18a2778d5172a64d30c11a060c7" class="w-12"></div>
+        </div>
+    </section>
+
+    <!-- 右側日誌區 -->
+    <main class="flex-grow flex flex-col h-full overflow-hidden relative bg-white/60">
+        <header class="bg-white border-b border-slate-200 p-6 flex flex-col gap-4">
+            <div class="flex justify-between items-center font-black italic">
+                <h3 class="text-xl tracking-tighter">冒險日誌 (QUEST LOG)</h3>
+                <div class="flex gap-4">
+                    <button id="switch-user-btn" class="text-[10px] text-slate-400 hover:text-red-500 uppercase font-bold tracking-widest">切換身分</button>
+                    <button id="clear-btn" class="text-[10px] text-red-300 hover:text-red-500 uppercase font-bold tracking-widest">重置資料</button>
+                </div>
+            </div>
+            <div class="flex gap-8 border-b">
+                <button id="tab-itinerary" class="pb-3 text-sm font-black tab-active italic uppercase">行程計畫</button>
+                <button id="tab-checklist" class="pb-3 text-sm font-black text-slate-400 hover:text-slate-600 transition-all italic uppercase">裝備背包</button>
+            </div>
+        </header>
+
+        <div id="content-itinerary" class="itinerary-list overflow-y-auto p-6 space-y-4">
+            <!-- 彩蛋: 卡比獸餵食 -->
+            <div id="empty-state" class="flex flex-col items-center justify-center py-32 text-slate-300 opacity-60">
+                <div class="relative cursor-pointer group" onclick="window.showToast('餵食成功！夥伴卡比獸吃飽了 🍎')">
+                    <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/official-artwork/143.png" class="w-44 mb-6 grayscale group-hover:grayscale-0 transition-all">
+                    <div class="absolute -top-4 -right-4 bg-white p-2 rounded-full shadow-sm border border-slate-100 flex items-center justify-center">
+                        <img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/items/oran-berry.png" class="w-8 animate-bounce" alt="Oran Berry">
+                    </div>
+                </div>
+                <p class="text-xs font-black italic tracking-widest uppercase text-center">卡比獸在睡覺... 點擊樹果餵食它！</p>
+            </div>
+        </div>
+
+        <div id="content-checklist" class="hidden p-6 bg-white/50 h-full"><div class="grid grid-cols-1 lg:grid-cols-2 gap-6" id="checklist-grid"></div></div>
+
+        <footer class="p-4 bg-white/95 border-t border-slate-200 text-[10px] text-slate-400 flex justify-between px-6 font-bold italic tracking-tighter uppercase">
+            <span class="flex items-center gap-2 text-green-500 italic"><i class="fas fa-bolt animate-pulse text-yellow-400"></i> 同步電力：100%</span>
+            <span id="last-update">--</span>
+        </footer>
+    </main>
+
+    <!-- AI 顧問 -->
+    <div class="fixed bottom-6 right-6 z-[100] flex flex-col items-end">
+        <div id="chat-widget" class="chat-hidden w-80 md:w-[400px] bg-white rounded-3xl shadow-2xl overflow-hidden mb-6 border-4 border-slate-900 flex flex-col h-[550px]">
+            <div class="p-5 bg-slate-900 text-white flex justify-between items-center">
+                <div class="flex items-center gap-3"><span class="text-sm font-black italic uppercase">夥伴冒險助手</span></div>
+                <button id="chat-minimize" class="w-10 h-10 flex items-center justify-center hover:bg-white/10 rounded-full"><i class="fas fa-chevron-down text-xl"></i></button>
+            </div>
+            <div id="chat-messages" class="flex-grow overflow-y-auto p-6 space-y-5 bg-slate-50 text-sm font-bold italic">
+                <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm text-slate-600 italic">Pika Pika! ⚡️ VVN & YEN 您們好！我是嚮導。</div>
+            </div>
+            <div class="p-5 bg-white border-t border-slate-100 flex gap-2">
+                <input id="chat-input" type="text" placeholder="發問..." class="flex-grow p-3 rounded-xl bg-slate-100 text-sm font-bold border-none outline-none focus:ring-4 focus:ring-rose-500/20">
+                <button id="send-chat" class="text-rose-600 p-2"><i class="fas fa-paper-plane text-xl"></i></button>
+            </div>
+        </div>
+        <button id="pokeball-launcher" class="pokeball-btn shadow-2xl active:scale-95"></button>
+    </div>
+
+    <!-- Toast 提示 -->
+    <div id="toast" class="fixed top-8 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-8 py-4 rounded-full shadow-2xl translate-y-[-200%] transition-transform duration-500 z-[2000000] text-sm flex items-center gap-3">
+        <i class="fas fa-check-circle text-green-400"></i> <span id="toast-text">成功</span>
+    </div>
+</body>
+</html>
