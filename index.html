@@ -3,10 +3,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>AI 旅遊共同規劃助手 - VVN & YEN 牽手冒險篇</title>
+    <title>AI 旅遊共同規劃助手 - VVN & YEN 牽手冒險篇 (Telegram版)</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <!-- PDF 生成庫 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+    
     <!-- Firebase SDK -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
@@ -15,19 +18,20 @@
 
         // --- 1. 金鑰配置 ---
         const MAP_API_KEY = "AIzaSyDySqsuuYqf9fymqhAfhc-sEeA9A9tabQE"; 
-        const GEMINI_API_KEY = "AIzaSyDySqsuuYqf9fymqhAfhc-sEeA9A9tabQE"; 
+        const GEMINI_API_KEY = "AIzaSyCpGacX5CrDu_BiRJBY9glYCYUiEh6j-kw"; // 已保留您的 Key
         const WEATHER_KEY = "59b4ba32b37d36254fe648f969f5bf56"; 
 
-        // --- Firebase 設定檢查與初始化 ---
+        // --- Telegram 預設配置 (已更新您的資訊) ---
+        const DEFAULT_TG_TOKEN = "7613569947:AAFCoDccSUNpnAWXkv5URdNFtQ5a6XkK0GU";
+        const DEFAULT_TG_CHAT_ID = "-1002733795160";
+
+        // --- Firebase 設定 ---
         let firebaseConfig;
         
-        // 檢查是否在 Canvas 環境或是本地環境
         if (typeof __firebase_config !== 'undefined') {
-            // 在 Canvas 線上環境，直接使用注入的設定
             firebaseConfig = JSON.parse(__firebase_config);
         } else {
             // [重要] 下載後請在此處填入您的 Firebase 設定
-            // 您可以到 https://console.firebase.google.com/ 建立專案並取得以下資訊
             firebaseConfig = {
                 apiKey: "AIzaSyAQBeJRH8aUL0wA5e1ZoHmYpkbrG27zsJE",
                 authDomain: "travel-57e5f.firebaseapp.com",
@@ -36,11 +40,6 @@
                 messagingSenderId: "691861173646",
                 appId: "1:691861173646:web:7c829c13eeb3d7addf20df"
             };
-            
-            // 檢查使用者是否已設定 (簡單檢查 apiKey 是否被替換)
-            if (firebaseConfig.apiKey === "請填入您的_API_KEY") {
-                alert("⚠️ 請注意：\n\n這份檔案下載後，需要設定 Firebase 資料庫才能使用雲端功能。\n\n請用文字編輯器打開此檔案，在第 30 行左右填入您的 Firebase Config。");
-            }
         }
 
         const app = initializeApp(firebaseConfig);
@@ -53,17 +52,24 @@
         let checklistState = {};
         let selectedPlace = null;
         let userName = localStorage.getItem('planner_user_name') || "";
-        let map = null;
+        let map = null; 
 
-        // --- 3. 核心邏輯 (內部函式，不掛載到 Window 以避免汙染) ---
+        // --- 3. 核心邏輯 (內部函式) ---
 
-        // 初始化
         async function initApp() {
-            // 綁定靜態按鈕事件 (這是最穩定的做法)
+            // 綁定靜態按鈕事件
             document.getElementById('add-btn')?.addEventListener('click', addToItineraryCloud);
             document.getElementById('clear-btn')?.addEventListener('click', clearAllDataCloud);
             document.getElementById('switch-user-btn')?.addEventListener('click', () => { localStorage.clear(); location.reload(); });
             
+            // 分享按鈕
+            document.getElementById('share-btn')?.addEventListener('click', openShareModal);
+            document.getElementById('close-share-btn')?.addEventListener('click', closeShareModal);
+            document.getElementById('save-telegram-config')?.addEventListener('click', saveTelegramConfig);
+            document.getElementById('send-telegram-text')?.addEventListener('click', sendToTelegramText);
+            document.getElementById('download-pdf')?.addEventListener('click', () => generatePDF('download'));
+            document.getElementById('send-telegram-pdf')?.addEventListener('click', () => generatePDF('telegram'));
+
             // 身份選擇按鈕
             document.getElementById('btn-vvn')?.addEventListener('click', () => selectUser('VVN'));
             document.getElementById('btn-yen')?.addEventListener('click', () => selectUser('YEN'));
@@ -78,32 +84,25 @@
             document.getElementById('tab-itinerary')?.addEventListener('click', () => switchTab('itinerary'));
             document.getElementById('tab-checklist')?.addEventListener('click', () => switchTab('checklist'));
 
-            // *** 關鍵修復：事件代理 (Event Delegation) ***
-            // 監聽整個清單容器的點擊，而不是個別按鈕
+            // 事件代理
             const listContainer = document.getElementById('content-itinerary');
-            
-            // 點擊空白處關閉所有選單
             document.addEventListener('click', (e) => {
-                if (!e.target.closest('.menu-trigger')) {
+                if (!e.target.closest('.menu-trigger') && !e.target.closest('#time-modal') && !e.target.closest('#share-modal')) {
                     document.querySelectorAll('.dropdown-menu').forEach(el => el.classList.add('hidden'));
                 }
             });
 
             listContainer?.addEventListener('click', (e) => {
-                // 1. 切換選單顯示
                 const menuBtn = e.target.closest('.menu-trigger');
                 if (menuBtn) {
                     e.stopPropagation();
                     const menu = menuBtn.nextElementSibling;
-                    // 先關閉其他所有選單
                     document.querySelectorAll('.dropdown-menu').forEach(el => {
                         if (el !== menu) el.classList.add('hidden');
                     });
                     menu.classList.toggle('hidden');
                     return;
                 }
-
-                // 2. 刪除選項
                 const deleteOption = e.target.closest('.delete-option');
                 if (deleteOption) {
                     e.stopPropagation();
@@ -111,22 +110,27 @@
                     deleteItemCloud(id);
                     return;
                 }
-
-                // 3. 地圖選項 (<a> 標籤，讓它自然跳轉)
-                const mapOption = e.target.closest('.map-option');
-                if (mapOption) {
+                const editOption = e.target.closest('.edit-time-option');
+                if (editOption) {
                     e.stopPropagation();
+                    const id = editOption.dataset.id;
+                    const time = editOption.dataset.time;
+                    openTimeEditModal(id, time);
+                    return;
                 }
+                const mapOption = e.target.closest('.map-option');
+                if (mapOption) e.stopPropagation();
             });
 
             const checklistContainer = document.getElementById('checklist-grid');
             checklistContainer?.addEventListener('change', (e) => {
-                if (e.target.type === 'checkbox') {
-                    toggleCheckCloud(e.target.dataset.key);
-                }
+                if (e.target.type === 'checkbox') toggleCheckCloud(e.target.dataset.key);
             });
 
-            // Firebase 登入
+            // 時間修改彈窗按鈕
+            document.getElementById('cancel-time-btn')?.addEventListener('click', closeTimeModal);
+            document.getElementById('save-time-btn')?.addEventListener('click', saveTimeEdit);
+
             if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
                 await signInWithCustomToken(auth, __initial_auth_token);
             } else {
@@ -143,29 +147,192 @@
                 }
             });
 
+            // 載入 Telegram 設定
+            loadTelegramConfig();
+
             const script = document.createElement('script');
             script.src = `https://maps.googleapis.com/maps/api/js?key=${MAP_API_KEY}&libraries=places&callback=initMapGlobal`;
             script.async = true; script.defer = true;
             document.head.appendChild(script);
         }
 
-        // --- 功能實作 ---
+        // --- Telegram & PDF 功能 ---
+
+        function openShareModal() {
+            document.getElementById('share-modal').classList.remove('hidden');
+        }
+
+        function closeShareModal() {
+            document.getElementById('share-modal').classList.add('hidden');
+        }
+
+        function loadTelegramConfig() {
+            // 使用預設值更新
+            const token = DEFAULT_TG_TOKEN;
+            const chatId = DEFAULT_TG_CHAT_ID;
+            
+            // 自動寫入 LocalStorage 確保功能正常
+            localStorage.setItem('tg_bot_token', token);
+            localStorage.setItem('tg_chat_id', chatId);
+            
+            // 填入 UI
+            const tokenInput = document.getElementById('tg-bot-token');
+            const chatIdInput = document.getElementById('tg-chat-id');
+            if(tokenInput) tokenInput.value = token;
+            if(chatIdInput) chatIdInput.value = chatId;
+        }
+
+        function saveTelegramConfig() {
+            const token = document.getElementById('tg-bot-token').value.trim();
+            const chatId = document.getElementById('tg-chat-id').value.trim();
+            if (token && chatId) {
+                localStorage.setItem('tg_bot_token', token);
+                localStorage.setItem('tg_chat_id', chatId);
+                showToast("Telegram 設定已儲存 ✅");
+            } else {
+                showToast("請填寫完整資訊 ⚠️");
+            }
+        }
+
+        async function sendToTelegramText() {
+            const token = localStorage.getItem('tg_bot_token');
+            const chatId = localStorage.getItem('tg_chat_id');
+            
+            if (!token || !chatId) {
+                showToast("請先儲存 Telegram 設定 ⚠️");
+                return;
+            }
+
+            if (itinerary.length === 0) {
+                showToast("目前沒有行程喔！");
+                return;
+            }
+
+            showToast("正在傳送行程到 Telegram...");
+
+            // 整理文字訊息
+            let message = `🇯🇵 <b>VVN & YEN 的日本冒險計畫</b>\n\n`;
+            let lastDate = "";
+            
+            itinerary.forEach((item, idx) => {
+                if (item.date !== lastDate) {
+                    message += `\n📅 <b>${item.date}</b>\n------------------\n`;
+                    lastDate = item.date;
+                }
+                message += `⏰ ${item.time} - ${item.name}\n`;
+                message += `   (由 ${item.createdBy} 新增)\n`;
+                // Google Maps 連結
+                message += `   📍 <a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(item.name)}&query_place_id=${item.lat},${item.lng}">地圖導航</a>\n\n`;
+            });
+
+            message += `\n<i>Auto-generated by AI Travel Planner</i> ⚡️`;
+
+            try {
+                const url = `https://api.telegram.org/bot${token}/sendMessage`;
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        chat_id: chatId,
+                        text: message,
+                        parse_mode: 'HTML',
+                        disable_web_page_preview: true
+                    })
+                });
+
+                if (response.ok) {
+                    showToast("傳送成功！🚀");
+                } else {
+                    const err = await response.json();
+                    console.error('TG Error:', err);
+                    showToast("傳送失敗，請檢查 Token/ID");
+                }
+            } catch (error) {
+                console.error(error);
+                showToast("網路錯誤");
+            }
+        }
+
+        function generatePDF(mode) {
+            const element = document.getElementById('content-itinerary');
+            if (itinerary.length === 0) return showToast("沒有行程可以輸出");
+
+            // 暫時隱藏 UI 元素以利截圖
+            element.classList.add('printing-mode');
+            
+            showToast(mode === 'download' ? "正在製作 PDF..." : "正在製作 PDF 並傳送...");
+
+            const opt = {
+                margin:       10,
+                filename:     `Japan_Trip_${new Date().toISOString().split('T')[0]}.pdf`,
+                image:        { type: 'jpeg', quality: 0.98 },
+                html2canvas:  { scale: 2, useCORS: true },
+                jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' }
+            };
+
+            // 標題
+            const header = document.createElement('div');
+            header.innerHTML = `<h1 style="text-align:center; font-size: 24px; font-weight: bold; margin-bottom: 20px; color: #1e293b;">🇯🇵 VVN & YEN 日本冒險計畫書</h1>`;
+            element.prepend(header);
+
+            if (mode === 'download') {
+                html2pdf().set(opt).from(element).save().then(() => {
+                    element.classList.remove('printing-mode');
+                    header.remove();
+                    showToast("PDF 下載完成！📥");
+                });
+            } else if (mode === 'telegram') {
+                html2pdf().set(opt).from(element).output('blob').then(async (blob) => {
+                    element.classList.remove('printing-mode');
+                    header.remove();
+                    await sendPDFToTelegram(blob);
+                });
+            }
+        }
+
+        async function sendPDFToTelegram(blob) {
+            const token = localStorage.getItem('tg_bot_token');
+            const chatId = localStorage.getItem('tg_chat_id');
+            
+            if (!token || !chatId) return showToast("請先設定 Telegram");
+
+            const formData = new FormData();
+            formData.append('chat_id', chatId);
+            formData.append('document', blob, `Japan_Trip_${new Date().toISOString().split('T')[0]}.pdf`);
+            formData.append('caption', '📄 這是您最新的行程 PDF 檔案！');
+
+            try {
+                showToast("正在上傳 PDF 到 Telegram...");
+                const response = await fetch(`https://api.telegram.org/bot${token}/sendDocument`, {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (response.ok) {
+                    showToast("PDF 已發送到群組！✈️");
+                } else {
+                    showToast("發送失敗");
+                }
+            } catch (e) {
+                console.error(e);
+                showToast("發送錯誤");
+            }
+        }
+
+        // --- End of New Features ---
 
         function updateHeaderStyles(currentName) {
             const vvnLabel = document.getElementById('header-name-vvn');
             const yenLabel = document.getElementById('header-name-yen');
-            
             if(vvnLabel && yenLabel) {
-                // 重置
                 vvnLabel.classList.remove('text-rose-500', 'text-slate-400');
                 yenLabel.classList.remove('text-rose-500', 'text-slate-400');
-
                 if (currentName === 'VVN') {
-                    vvnLabel.classList.add('text-rose-500'); // 紅色
-                    yenLabel.classList.add('text-slate-400'); // 灰色
+                    vvnLabel.classList.add('text-rose-500'); 
+                    yenLabel.classList.add('text-slate-400'); 
                 } else if (currentName === 'YEN') {
-                    vvnLabel.classList.add('text-slate-400'); // 灰色
-                    yenLabel.classList.add('text-rose-500'); // 紅色
+                    vvnLabel.classList.add('text-slate-400'); 
+                    yenLabel.classList.add('text-rose-500'); 
                 }
             }
         }
@@ -207,16 +374,42 @@
                     temp: document.getElementById("temp")?.innerText || "--°C",
                     rain: document.getElementById("rain-chance")?.innerText || "--%",
                     createdBy: userName,
-                    createdAt: Date.now(),
-                    order: itinerary.length
+                    createdAt: Date.now()
                 };
-                await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'itinerary'), newItem);
+                
+                let tempItinerary = [...itinerary, newItem];
+                tempItinerary.sort((a, b) => {
+                    const dateA = a.date || "9999-99-99";
+                    const dateB = b.date || "9999-99-99";
+                    if (dateA !== dateB) return dateA.localeCompare(dateB);
+                    return (a.time || "00:00").localeCompare(b.time || "00:00");
+                });
+
+                const batch = writeBatch(db);
+                const newDocRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'itinerary'));
+                
+                tempItinerary.forEach((item, index) => {
+                    if (item === newItem) {
+                        batch.set(newDocRef, { ...item, order: index });
+                    } else {
+                        if (item.order !== index) {
+                            const ref = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', item.id);
+                            batch.update(ref, { order: index });
+                        }
+                    }
+                });
+
+                await batch.commit();
                 showToast(`捕捉行程成功！✨`);
+                
                 document.getElementById("weather-section").classList.add("hidden");
                 document.getElementById("search-placeholder").classList.remove("hidden");
                 document.getElementById("pac-input").value = "";
                 selectedPlace = null;
-            } catch (error) { console.error(error); showToast("新增失敗 (請檢查 Firebase 設定)"); }
+            } catch (error) {
+                console.error("新增失敗:", error);
+                showToast("新增失敗，請重試");
+            }
         }
 
         async function deleteItemCloud(docId) {
@@ -225,7 +418,40 @@
                 const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', docId);
                 await deleteDoc(docRef);
                 showToast("行程已移除 ❌");
-            } catch (error) { console.error(error); showToast("移除失敗"); }
+            } catch (error) {
+                console.error("刪除失敗:", error);
+                showToast("移除失敗");
+            }
+        }
+
+        // 修改時間功能
+        function openTimeEditModal(id, currentTime) {
+            document.getElementById('edit-time-id').value = id;
+            document.getElementById('edit-time-input').value = currentTime;
+            document.getElementById('time-modal').classList.remove('hidden');
+            // 關閉所有選單
+            document.querySelectorAll('.dropdown-menu').forEach(el => el.classList.add('hidden'));
+        }
+
+        function closeTimeModal() {
+            document.getElementById('time-modal').classList.add('hidden');
+        }
+
+        async function saveTimeEdit() {
+            const id = document.getElementById('edit-time-id').value;
+            const newTime = document.getElementById('edit-time-input').value;
+            
+            if (!id || !newTime) return;
+            
+            try {
+                const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'itinerary', id);
+                await updateDoc(docRef, { time: newTime });
+                showToast("時間更新成功！⏱️");
+                closeTimeModal();
+            } catch (error) {
+                console.error("更新失敗:", error);
+                showToast("更新失敗");
+            }
         }
 
         async function clearAllDataCloud() {
@@ -237,7 +463,10 @@
                 snapshot.forEach(d => batch.delete(d.ref));
                 await batch.commit();
                 showToast("雲端資料已重置 ✨");
-            } catch (error) { console.error(error); showToast("重置失敗"); }
+            } catch (error) {
+                console.error("清空失敗:", error);
+                showToast("重置失敗");
+            }
         }
 
         async function toggleCheckCloud(itemKey) {
@@ -248,6 +477,7 @@
             } catch (e) { console.error(e); }
         }
 
+        // 同步機制
         function startSyncing() {
             if (!auth.currentUser) return;
             
@@ -255,8 +485,9 @@
             onSnapshot(itineraryRef, (snapshot) => {
                 const data = [];
                 snapshot.forEach(doc => data.push({ id: doc.id, ...doc.data() }));
+                // 優先使用 order 排序
                 itinerary = data.sort((a, b) => (a.order || 0) - (b.order || 0));
-                refreshUI();
+                refreshUI(); 
             });
 
             const checklistRef = collection(db, 'artifacts', appId, 'public', 'data', 'checklist');
@@ -268,7 +499,15 @@
             });
         }
 
-        // Map Callback
+        function loadGoogleMaps() {
+            const script = document.createElement('script');
+            script.src = `https://maps.googleapis.com/maps/api/js?key=${MAP_API_KEY}&libraries=places&callback=initMapGlobal`;
+            script.async = true; 
+            script.defer = true;
+            document.head.appendChild(script);
+        }
+
+        // Map Callback (Fixed Scope)
         window.initMapGlobal = () => {
             const tokyo = { lat: 35.6895, lng: 139.6917 };
             map = new google.maps.Map(document.getElementById("map"), {
@@ -285,6 +524,7 @@
             });
             
             autocomplete.bindTo("bounds", map);
+            
             autocomplete.addListener("place_changed", async () => {
                 const place = autocomplete.getPlace();
                 if (!place || !place.geometry) return;
@@ -354,7 +594,7 @@
 
                     card.innerHTML = `
                         <!-- 左側：下拉選單區 -->
-                        <div class="relative">
+                        <div class="relative menu-trigger-container">
                             <button class="menu-trigger w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-600 transition-colors">
                                 <i class="fas fa-ellipsis-v"></i>
                             </button>
@@ -362,6 +602,9 @@
                                 <a href="${mapUrl}" target="_blank" class="map-option block w-full text-left px-4 py-3 hover:bg-blue-50 text-xs font-bold text-slate-600 transition-colors flex items-center">
                                     <i class="fas fa-map-marked-alt mr-2 text-blue-500"></i>開啟地圖
                                 </a>
+                                <button class="edit-time-option block w-full text-left px-4 py-3 hover:bg-yellow-50 text-yellow-600 text-xs font-bold transition-colors border-t border-slate-50 flex items-center" data-id="${item.id}" data-time="${item.time}">
+                                    <i class="fas fa-clock mr-2"></i>修改時間
+                                </button>
                                 <button class="delete-option block w-full text-left px-4 py-3 hover:bg-red-50 text-red-500 text-xs font-bold transition-colors border-t border-slate-50 flex items-center" data-id="${item.id}">
                                     <i class="fas fa-trash-alt mr-2"></i>刪除行程
                                 </button>
@@ -373,7 +616,7 @@
                         <div class="flex-grow pl-2 border-l border-slate-100 ml-2 overflow-hidden">
                             <div class="flex items-center gap-2 mb-1 flex-wrap">
                                 <span class="bg-rose-600 text-white w-5 h-5 rounded text-[9px] flex items-center justify-center font-bold flex-shrink-0">${idx + 1}</span>
-                                <span class="text-[10px] font-bold text-slate-400 whitespace-nowrap">${item.time}</span>
+                                <span class="text-[10px] font-bold text-slate-400 whitespace-nowrap time-display">${item.time}</span>
                                 <span class="text-[9px] font-bold text-slate-300 border px-1 rounded ml-1 uppercase whitespace-nowrap">${item.createdBy}</span>
                             </div>
                             <h4 class="font-bold text-slate-800 text-sm truncate">${item.name}</h4>
@@ -401,6 +644,7 @@
                     onEnd: async function () {
                          const cards = Array.from(el.querySelectorAll('.itinerary-card'));
                          const batch = writeBatch(db);
+                         
                          cards.forEach((card, idx) => {
                              const id = card.dataset.id;
                              if (id) {
@@ -426,7 +670,7 @@
                 "電子產品": ["手機與充電線", "行動電源", "日本轉接頭", "Wifi機/網卡"],
                 "日常用品": ["換洗衣物", "好走路的鞋", "手帕/毛巾", "環保袋"]
             };
-            const catImg = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/items/berry.png";
+            const catImg = "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/items/oran-berry.png";
 
             Object.entries(DEFAULT_CHECKLIST).forEach(([cat, items]) => {
                 const div = document.createElement('div'); 
@@ -481,14 +725,20 @@
             }
         }
 
-        // Gemini AI
+        // Gemini AI (已修正：使用 2.5-flash-preview)
         async function askGemini(query) {
             const systemPrompt = "你是專業的日本旅遊助手。請用繁體中文回答。";
             try {
+                // 使用在 Canvas 環境下可用的 gemini-2.5-flash-preview
                 const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${GEMINI_API_KEY}`, {
                     method: "POST", headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({ contents: [{ parts: [{ text: query }] }], systemInstruction: { parts: [{ text: systemPrompt }] } })
                 });
+                if (!response.ok) {
+                    const err = await response.json();
+                    console.error("Gemini API Error:", err);
+                    return "抱歉，AI 暫時無法回應，請檢查金鑰權限。";
+                }
                 const result = await response.json();
                 return result.candidates?.[0]?.content?.parts?.[0]?.text || "抱歉，目前無法回答。";
             } catch (e) { return "連線失敗，請檢查 API Key。"; }
@@ -590,6 +840,8 @@
         .adventure-path { height: 60px; background: #fff; position: relative; overflow: hidden; border-top: 1px solid #e2e8f0; }
         @keyframes chase { 0% { left: -150px; } 100% { left: 110%; } }
         .chaser { position: absolute; bottom: 8px; z-index: 10; animation: chase 12s infinite linear; }
+        .ash-bike { width: 50px; image-rendering: pixelated; }
+        .pika-sprite { width: 50px; }
         
         /* AI 對話框 */
         #chat-widget { transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1); transform-origin: bottom right; z-index: 100; }
@@ -609,6 +861,12 @@
         
         .pac-container { z-index: 999999 !important; border-radius: 12px !important; border: 1px solid #e2e8f0 !important; box-shadow: 0 10px 25px rgba(0,0,0,0.1) !important; }
         .itinerary-list, .checklist-container { height: calc(100vh - 220px); }
+
+        /* 列印模式樣式 */
+        .printing-mode .menu-trigger-container,
+        .printing-mode .drag-handle { display: none !important; }
+        .printing-mode .itinerary-card { border-left-width: 8px !important; margin-bottom: 10px; page-break-inside: avoid; }
+        .printing-mode { background: white !important; padding: 20px !important; }
     </style>
 </head>
 <body class="flex flex-col md:flex-row">
@@ -620,6 +878,60 @@
         <div class="battle-bar bar-b"></div>
         <div class="absolute inset-0 flex flex-col items-center justify-center z-20 text-white font-black italic">
             <h1 id="battle-text" class="text-3xl tracking-widest text-center px-6">冒險準備中！</h1>
+        </div>
+    </div>
+
+    <!-- Telegram & 分享設定彈窗 -->
+    <div id="share-modal" class="fixed inset-0 bg-slate-900/60 z-[1000000] flex items-center justify-center backdrop-blur-sm hidden">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl w-[400px] border border-slate-200 animate-fade-in relative">
+            <button id="close-share-btn" class="absolute top-4 right-4 text-slate-400 hover:text-slate-600"><i class="fas fa-times text-xl"></i></button>
+            
+            <h3 class="text-lg font-bold mb-4 text-slate-800 flex items-center gap-2">
+                <i class="fab fa-telegram text-blue-500"></i> 推播設定 & 匯出
+            </h3>
+
+            <div class="space-y-3 mb-6">
+                <div>
+                    <label class="text-xs font-bold text-slate-400 block mb-1">Telegram Bot Token</label>
+                    <input id="tg-bot-token" type="password" placeholder="輸入 Bot Token..." class="w-full p-2 rounded-lg bg-slate-50 border border-slate-200 text-sm">
+                </div>
+                <div>
+                    <label class="text-xs font-bold text-slate-400 block mb-1">Chat ID (群組或個人 ID)</label>
+                    <div class="flex gap-2">
+                        <input id="tg-chat-id" type="text" placeholder="輸入 Chat ID..." class="w-full p-2 rounded-lg bg-slate-50 border border-slate-200 text-sm">
+                        <button id="save-telegram-config" class="bg-blue-500 text-white px-3 rounded-lg text-xs font-bold whitespace-nowrap hover:bg-blue-600">儲存</button>
+                    </div>
+                    <p class="text-[10px] text-slate-400 mt-1">💡 如何取得？ <a href="https://core.telegram.org/bots/tutorial" target="_blank" class="underline hover:text-blue-500">BotFather 教學</a></p>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+                <button id="send-telegram-text" class="py-3 px-4 bg-blue-50 text-blue-600 rounded-xl font-bold text-sm hover:bg-blue-100 transition-colors flex flex-col items-center gap-1">
+                    <i class="fas fa-paper-plane text-lg"></i>
+                    <span>推播文字行程</span>
+                </button>
+                <button id="send-telegram-pdf" class="py-3 px-4 bg-indigo-50 text-indigo-600 rounded-xl font-bold text-sm hover:bg-indigo-100 transition-colors flex flex-col items-center gap-1">
+                    <i class="fas fa-file-pdf text-lg"></i>
+                    <span>推播 PDF</span>
+                </button>
+                <button id="download-pdf" class="py-3 px-4 bg-slate-50 text-slate-600 rounded-xl font-bold text-sm hover:bg-slate-100 transition-colors flex flex-col items-center gap-1 col-span-2 border border-slate-200">
+                    <i class="fas fa-download text-lg"></i>
+                    <span>下載 PDF (可自行 Email)</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 時間修改彈窗 -->
+    <div id="time-modal" class="fixed inset-0 bg-slate-900/60 z-[1000000] flex items-center justify-center backdrop-blur-sm hidden">
+        <div class="bg-white p-6 rounded-2xl shadow-2xl w-80 text-center border border-slate-200 animate-fade-in">
+            <h3 class="text-lg font-bold mb-4 text-slate-800">修改行程時間</h3>
+            <input id="edit-time-input" type="time" class="w-full p-3 rounded-xl bg-slate-50 border border-slate-200 text-center mb-4 text-xl font-bold focus:ring-2 focus:ring-blue-500 outline-none">
+            <input id="edit-time-id" type="hidden">
+            <div class="flex gap-2">
+                <button id="cancel-time-btn" class="flex-1 py-2 rounded-lg text-slate-500 hover:bg-slate-100 font-bold transition-colors">取消</button>
+                <button id="save-time-btn" class="flex-1 py-2 rounded-lg bg-slate-900 text-white hover:bg-slate-800 font-bold transition-colors">儲存</button>
+            </div>
         </div>
     </div>
 
@@ -717,7 +1029,9 @@
 
         <div class="adventure-path">
             <div class="chaser" style="animation-delay: 0s;"><img src="https://media.tenor.com/S-KAnS39M0wAAAAj/ash-cycling.gif" class="w-12"></div>
-            <div class="chaser" style="animation-delay: -1.5s;"><img src="https://gd-hbimg-edge.huabanimg.com/b0c6d99889df54d5a79469c0cc6f8f92825a01ca4d37-4mflLx_fw658?auth_key=1766491200-e6efa061b8964212a2a68e1601d389de-0-9a72a18a2778d5172a64d30c11a060c7" class="w-12"></div>
+            <div class="chaser" style="animation-delay: -1.5s;"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/showdown/25.gif" class="w-12"></div>
+            <div class="chaser" style="animation-delay: -3.0s;"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/showdown/25.gif" class="w-12"></div>
+            <div class="chaser" style="animation-delay: -4.5s;"><img src="https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/showdown/25.gif" class="w-12"></div>
         </div>
     </section>
 
@@ -727,7 +1041,10 @@
             <div class="flex justify-between items-center font-black italic">
                 <h3 class="text-xl tracking-tighter">冒險日誌 (QUEST LOG)</h3>
                 <div class="flex gap-4">
-                    <button id="switch-user-btn" class="text-[10px] text-slate-400 hover:text-red-500 uppercase font-bold tracking-widest">切換身分</button>
+                    <button id="share-btn" class="text-[10px] text-blue-500 hover:text-blue-700 uppercase font-bold tracking-widest flex items-center gap-1">
+                        <i class="fas fa-share-alt"></i> 分享/匯出
+                    </button>
+                    <button id="switch-user-btn" class="text-[10px] text-slate-400 hover:text-slate-600 uppercase font-bold tracking-widest">切換身分</button>
                     <button id="clear-btn" class="text-[10px] text-red-300 hover:text-red-500 uppercase font-bold tracking-widest">重置資料</button>
                 </div>
             </div>
